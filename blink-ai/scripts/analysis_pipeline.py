@@ -91,6 +91,8 @@ def prefixes(config):
     if entry["layout"]=="single":return [path]
     suffix=formats.SUFFIXES[entry["format"]][0]
     if not path.is_dir():raise ValueError("Multi input.path must be a directory")
+    if entry["format"] in ("vcf","vcf_gz") and any(path.glob("*.vcf")) and any(path.glob("*.vcf.gz")):
+        raise ValueError("Mixed .vcf and .vcf.gz chunks would omit data")
     files=list(path.glob("*"+suffix))
     if entry["format"]=="hapmap" and not files:files=list(path.glob("*.hmp.txt"));suffix=".hmp.txt"
     result=[];seen=set()
@@ -104,16 +106,98 @@ def prefixes(config):
     return [path for _,path in sorted(result)]
 
 
+def join_masked_parts(chunks, target, variants):
+    """BLINK2 binary merge rejects missing trailers. Copy complete marker rows only."""
+    for suffix in (".pre", ".pos", ".val"):
+        with formats.ext(target, suffix).open("xb") as output:
+            for prefix, plane_size in chunks:
+                with formats.ext(prefix, suffix).open("rb") as source:
+                    remaining = plane_size if suffix != ".val" else formats.ext(prefix, suffix).stat().st_size
+                    while remaining:
+                        block = source.read(min(remaining, 1024 * 1024))
+                        if not block:
+                            raise ValueError("Truncated BLINK chunk")
+                        output.write(block)
+                        remaining -= len(block)
+            if suffix != ".val":
+                output.write((3).to_bytes(4, "little"))
+    with formats.ext(target, ".map").open("x", encoding="utf-8", newline="\n") as output:
+        output.write("rs\tchr\tpos\n")
+        for row in variants:
+            output.write("{snp_id}\t{chromosome}\t{position}\n".format(**row))
+
+
+def merge(directory, input_format, output_dir, allow_lossy=False, allow_synthetic=False):
+    """Build a reusable BLINK dataset before QC, imputation or phenotype selection."""
+    sources = prefixes({"input": {"layout": "multi", "format": input_format, "path": directory}})
+    root = Path(output_dir).resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    parts = root / "parts"
+    parts.mkdir()
+    (root / "output").mkdir()
+    target = root / "output/data"
+    samples, variants = None, []
+    changes, synthetic = set(), False
+    digest = hashlib.sha256()
+    commands, chunks = [], []
+    masked = False
+    for i, source in enumerate(sources, 1):
+        folder = root / ("convert_%03d" % i)
+        record = formats.convert(source, input_format, "blink", folder,
+                                 allow_synthetic=allow_synthetic, allow_lossy=allow_lossy)
+        changes.update(record["information_changes"])
+        synthetic |= record["synthetic_alleles"]
+        prefix = folder / "output/data"
+        current = formats.load_samples(formats.ext(prefix, ".samples.tsv"))
+        if samples is not None and samples != current:
+            raise ValueError("Sample identities/order differ in chunk " + str(source))
+        samples = current
+        rows = formats.read_tsv(formats.ext(prefix, ".variants.tsv"))
+        variants.extend(rows)
+        formats.blink_digest(prefix, len(samples), len(rows), digest)
+        plane_size = 8 * ((len(samples) + 63) // 64) * len(rows)
+        chunks.append((prefix, plane_size))
+        masked |= any(formats.ext(prefix, suffix).stat().st_size > plane_size for suffix in (".pre", ".pos"))
+    formats.validate_metadata(samples, variants)
+    env = runner.inspect_environment()
+    if not env["ready"]:
+        raise ValueError("Native BLINK2 prerequisites unavailable")
+    if masked:
+        join_masked_parts(chunks, target, variants)
+    else:
+        for i, (prefix, _) in enumerate(chunks, 1):
+            for suffix in (*formats.SUFFIXES["blink"], ".inf"):
+                shutil.copyfile(formats.ext(prefix, suffix), formats.ext(parts / ("%03d_chunk" % i), suffix))
+        formats.execute([env["engine"]["resolved_path"], "merge", "--binary", "--noimp",
+                         "--file", parts, "--out", target], root, "merge", commands)
+    merged_map = formats.map_variants(target)
+    if len(merged_map) != len(variants) or any(
+            a[key] != b[key] for a, b in zip(merged_map, variants)
+            for key in ("snp_id", "chromosome", "position")):
+        raise ValueError("Merged marker order or coordinates differ")
+    del merged_map
+    formats.canonical_inf(target, samples, variants)
+    formats.write_tsv(formats.ext(target, ".samples.tsv"), formats.SAMPLE_HEADER, samples)
+    formats.write_tsv(formats.ext(target, ".variants.tsv"), formats.VARIANT_HEADER, variants)
+    formats.write_provenance(target, digest.hexdigest(), synthetic, sorted(changes))
+    checked = formats.inspect_input(target, "blink")
+    if checked["samples"] != samples or checked["variants"] != variants:
+        raise ValueError("Merged metadata differ")
+    result = {"status": "completed", "version": runner.VERSION, "engine": env["engine"],
+              "sample_count": len(samples), "marker_count": len(variants), "commands": commands,
+              "merge_method": "masked_plane_copy" if masked else "blink2",
+              "genotype_sha256": digest.hexdigest(), "information_changes": sorted(changes),
+              "sources": [str(p.resolve()) for p in sources], "output_prefix": str(target)}
+    runner.write_json(root / "merge.json", result)
+    return result
+
+
 def prepare(root):
     root=Path(root);config=read_json(root/"config.resolved.json");entry=config["input"]
     state(root,status="running",phase="prepare")
     env=runner.inspect_environment()
     if not env["ready"]:raise ValueError("Native engine environment unavailable")
-    tools=runner.load_manifest().get("conversion_tools",[])
-    tool=next((x for x in tools if x["system"]==env["host"]["system"] and x["architecture"]==env["host"]["architecture"]),None)
-    if not tool:raise ValueError("Native conversion extension missing; rebuild native binaries")
-    native=runner.bundled_path(runner.SKILL_ROOT,tool["path"])
-    if runner.sha256_file(native)!=tool["sha256"]:raise ValueError("Conversion extension hash mismatch")
+    native=env["engine"]["resolved_path"]
     sources=prefixes(config);samples=None;all_variants=[];parts=root/"work/parts";parts.mkdir();source_records=[];qc_summaries=[]
     for index,prefix in enumerate(sources,1):
         converted=root/"work"/("convert_%03d"%index)
@@ -124,11 +208,12 @@ def prepare(root):
         keep=config["samples"]["keep"] or [s["sample_id"] for s in samples]
         ids=[s["sample_id"] for s in samples]
         if len(set(keep))!=len(keep) or set(keep)-set(ids):raise ValueError("Unknown/repeated samples.keep IDs")
+        sample_index={value:i for i,value in enumerate(ids)}
         selection=root/"work/selected_indices.txt"
-        selection.write_text("\n".join(str(ids.index(value)) for value in keep)+"\n",encoding="ascii")
+        selection.write_text("\n".join(str(sample_index[value]) for value in keep)+"\n",encoding="ascii")
         target=parts/("%03d_chunk"%index)
         qc=config["qc"]
-        log=execute(root,[native,"--prepare",source, target,formats.ext(source,".samples.tsv"),formats.ext(source,".variants.tsv"),selection,
+        log=execute(root,[native,"prepare",source, target,formats.ext(source,".samples.tsv"),formats.ext(source,".variants.tsv"),selection,
                           qc["genotype_missing"],qc["maf_min"],qc["missing_max"]],"prepare_%03d"%index)
         summary=read_json(log);qc_summaries.append(summary)
         source_records.append({"path":str(prefix),"input_hashes":read_json(converted/"conversion.json")["input_files"],
@@ -140,11 +225,11 @@ def prepare(root):
         if all_variants and {v["snp_id"] for v in prepared["variants"]}.intersection(v["snp_id"] for v in all_variants):raise ValueError("Duplicate marker IDs across chunks")
         all_variants.extend(prepared["variants"])
     if not all_variants:raise ValueError("No marker passed genotype QC")
-    selected=[samples[[s["sample_id"] for s in samples].index(value)] for value in keep]
+    selected=[samples[sample_index[value]] for value in keep]
     if len(selected)<4:raise ValueError("GWAS requires at least four selected samples")
     hub=root/"work/genotype"
     if len(sources)>1:
-        execute(root,[env["engine"]["resolved_path"],"--multi","--file",parts,"--out",hub,"--binary","--compress"],"merge",config["runtime"]["timeout_seconds"])
+        execute(root,[native,"merge","--file",parts,"--out",hub,"--binary"],"merge",config["runtime"]["timeout_seconds"])
     else:
         actual=next(parts.glob("*.pre"));base=Path(str(actual)[:-4])
         for suffix in formats.SUFFIXES["blink"]:shutil.copyfile(formats.ext(base,suffix),formats.ext(hub,suffix))
@@ -160,12 +245,12 @@ def prepare(root):
     if config["simulation"]["enabled"]:
         if len(selected)*len(all_variants)>config["simulation"]["max_cells"]:raise ValueError("Simulation exceeds max_cells; explicit bounded GD required")
         if config["simulation"]["nqtn"]>len(all_variants):raise ValueError("simulation.nqtn exceeds retained markers")
-        execute(root,[native,hub,formats.ext(hub,".samples.tsv"),formats.ext(hub,".variants.tsv"),"numeric",root/"simulation/genotypes",len(all_variants)],"simulation_genotypes")
+        execute(root,[native,"export",hub,formats.ext(hub,".samples.tsv"),formats.ext(hub,".variants.tsv"),"numeric",root/"simulation/genotypes",len(all_variants)],"simulation_genotypes")
     context={"genotype":str(hub),"samples":selected,"variants":all_variants,"chromosome_codes":chromosome_codes,
-             "sources":source_records,"environment":env,"converter_sha256":tool["sha256"],"qc":qc_summaries}
+             "sources":source_records,"environment":env,"converter_sha256":env["engine"]["actual_sha256"],"qc":qc_summaries}
     runner.write_json(root/"context.json",context)
     state(root,phase="prepared",sample_count=len(selected),marker_count=len(all_variants),engine=env["engine"],
-          converter_sha256=tool["sha256"],sources=source_records)
+          converter_sha256=env["engine"]["actual_sha256"],sources=source_records)
     return context
 
 
@@ -194,6 +279,37 @@ def run_gwas_batch(root, index, engine, hub, parameters, marker_ids, deadline):
         "cycle_size": reductions[-1]["to"] if reductions else initial_size,
         "cycle_size_reductions": reductions,
     }
+
+
+def compute_pcs(root, context, options, timeout):
+    """Use the prepared full genome, preserving the GWAS marker set and sample order."""
+    count = options["count"]
+    if count + 3 >= len(context["samples"]):
+        raise ValueError("Too many PCs for the selected samples")
+    out = root / "results/ancestry"
+    argv = [context["environment"]["engine"]["resolved_path"], "qc",
+            "--file", context["genotype"], "--out", out,
+            "--grm-maf", options["grm_maf"], "--pca", count]
+    if options["method"] == "approx":
+        argv.append("approx")
+    for option, flag in (("threads", "--threads"), ("memory_mb", "--memory")):
+        if options[option] is not None:
+            argv.extend([flag, options[option]])
+    execute(root, argv, "pca", timeout)
+    summary = read_json(formats.ext(out, ".qc.json"))
+    pcs = formats.read_tsv(formats.ext(out, ".eigenvec"))
+    eigenvalues = formats.ext(out, ".eigenval").read_text().split()
+    if (summary["status"] != "completed" or len(pcs) != len(context["samples"])
+            or len(eigenvalues) != count or not all(math.isfinite(float(v)) for v in eigenvalues)):
+        raise ValueError("Incomplete BLINK2 PCA results")
+    names = ["PC%d" % (i+1) for i in range(count)]
+    for row, sample in zip(pcs, context["samples"]):
+        if (row.get("#FID"), row.get("IID")) != (sample["fid"], sample["iid"]):
+            raise ValueError("PCA sample identities/order differ from prepared input")
+        if any(key not in row or not math.isfinite(float(row[key])) for key in names):
+            raise ValueError("Invalid PCA coefficients")
+    state(root, pca=summary)
+    return [[float(row[key]) for row in pcs] for key in names]
 
 
 def analyze(root):
@@ -226,11 +342,20 @@ def analyze(root):
             if len(set(value for value in values if value!="nan"))<2:raise ValueError("Constant/empty phenotype: "+name)
         for sample in ids:handle.write(sample+" "+" ".join(number(data[sample][name],True) for name in names)+"\n")
     cov_names=[]
+    columns=[]
+    cov_id=None
     if cfg["covariates"]["path"]:
         cov_head,cov_id,cov_data=tabular(cfg["covariates"]["path"],cfg["covariates"]["id_column"])
         cov_names=cfg["covariates"]["columns"] or [name for name in cov_head if name!=cov_id]
         if set(ids)-set(cov_data) or set(cov_names)-set(cov_head):raise ValueError("Covariates have missing IDs/columns")
         columns=[[float(number(cov_data[s][name],False)) for s in ids] for name in cov_names]
+    if cfg["pca"]["count"]:
+        state(root,phase="pca")
+        pcs=compute_pcs(root,context,cfg["pca"],cfg["runtime"]["timeout_seconds"])
+        columns.extend(pcs)
+        cov_names.extend("BLINK2_PC%d"%(i+1) for i in range(len(pcs)))
+        state(root,phase="gwas")
+    if columns:
         if not cov_names or len(set(cov_names))!=len(cov_names) or cov_id in cov_names or len(cov_names)+3>=len(ids):
             raise ValueError("Invalid/repeated covariates or insufficient residual degrees of freedom")
         # Check full rank including intercept using stable elimination; no external Python dependencies.
@@ -248,7 +373,8 @@ def analyze(root):
                 rank+=1
         with formats.ext(hub,".cov").open("w",encoding="utf-8",newline="\n") as handle:
             handle.write("taxa "+" ".join("C%d"%i for i in range(len(cov_names)))+"\n")
-            for sample in ids:handle.write(sample+" "+" ".join(number(cov_data[sample][name],False) for name in cov_names)+"\n")
+            for i,sample in enumerate(ids):
+                handle.write(sample+" "+" ".join(format(column[i],".17g") for column in columns)+"\n")
     if any(counts[name]<=len(cov_names)+3 for name in selected_names):raise ValueError("Too few observed samples after accounting for covariates")
     marker_ids=[v["snp_id"] for v in context["variants"]]
     batches=[(0,selected_names)] if cfg["phenotype"]["traits"] is None and cfg["engine"]["trait"]==0 else [(names.index(name)+1,[name]) for name in selected_names]
@@ -263,13 +389,14 @@ def analyze(root):
             parameters["cycle_size"] = sizing["cycle_size"]
         for name in batch:
             result=Path(str(prefix)+"_"+internal[name]+"_GWAS_result.txt")
-            current=list(runner.iter_gwas_rows(result))
+            log_result=Path(str(prefix)+"_"+internal[name]+"_GWAS_log10P.txt")
+            current=list(runner.iter_gwas_rows(result, log_result))
             if [r["snp_id"] for r in current]!=marker_ids:raise ValueError("GWAS result marker set/order differs from prepared input")
             for value,meta in zip(current,context["variants"]):
                 if value["chromosome"]!=context["chromosome_codes"][meta["chromosome"]] or value["position"]!=int(meta["position"]):raise ValueError("GWAS coordinates differ from prepared input")
                 value.update(chromosome=meta["chromosome"],trait=name,trait_id=internal[name]);rows.append(value)
         completed_batches.append({"traits": batch, **sizing})
-    formats.write_tsv(root/"results/gwas.tsv",["snp_id","chromosome","position","maf","p_value","trait","trait_id"],rows)
+    formats.write_tsv(root/"results/gwas.tsv",["snp_id","chromosome","position","maf","p_value","trait","trait_id","log10_p"],rows)
     traits=[{"name":name,"id":internal[name],"observed_samples":counts[name]} for name in selected_names]
     runner.write_json(root/"results/traits.json",traits)
     state(root,phase="gwas_completed",traits=traits,gwas_batches=completed_batches,covariate_names=cov_names,ignored_phenotype_samples=sorted(set(data)-set(ids)))
@@ -291,34 +418,40 @@ def finalize(root):
             if not file.is_file() or file.stat().st_size<100:raise ValueError("Required plot missing/empty: "+str(file))
     lines = [
         "# BLINK-AI GWAS report", "", f"Run `{manifest['run_id']}`", "",
-        "BLINK_c computes the associations. The bundled GAPIT functions support simulation and plotting.", "",
-        "| Trait | Samples | Tested SNPs | Significant SNPs | Minimum P | Lambda (1 df) |",
-        "|---|---:|---:|---:|---:|---:|",
+        "BLINK2 %s computes the %s associations. The bundled GAPIT functions support simulation and plotting." % (manifest["engine"]["version"], cfg["engine"]["model"]), "",
+        "| Trait | Samples | Tested SNPs | NA | Significant SNPs | Minimum P | Max -log10(P) | Lambda (1 df) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for record in records:
         trait = str(record["name"]).replace("|", "\\|")
-        lines.append("| %s | %s | %s | %s | %.6g | %s |" % (
-            trait, record["samples"], record["markers"], record["significant"],
-            record["minimum_p"], record.get("lambda_gc"),
+        lines.append("| %s | %s | %s | %s | %s | %.6g | %.6g | %s |" % (
+            trait, record["samples"], record["markers"], record["unavailable"], record["significant"],
+            record["minimum_p"], record["max_neg_log10_p"], record.get("lambda_gc"),
         ))
     report = cfg["report"]
     read = sum(item["markers_read"] for item in context["qc"])
     imputed = sum(item["imputed_calls"] for item in context["qc"])
     lines += [
         "", f"{report['multiple_testing']} correction was applied separately to each trait at alpha = {report['alpha']}.",
+        "Unavailable tests (NA) remain in the full table and are excluded from corrections and plots.",
         "", f"Quality control selected {len(context['samples'])} samples, retained {len(context['variants'])} of {read} SNPs, and imputed {imputed} hard calls.",
         "", "The association results provide P values and minor allele frequencies. Effect estimates and independent causal loci require separate analysis.",
         "", "## Parameters and reproducibility", "", "```json", json.dumps(cfg["engine"], ensure_ascii=False, indent=2), "```", "",
         "See `context.json` for inputs, alignment, QC, and chromosome labels. See `manifest.json` for commands, executable hashes, and stage status.",
         "", "The solid line in the Manhattan plot shows the Bonferroni threshold. A dashed BH threshold appears when at least one test passes BH correction.", "",
     ]
+    if manifest.get("covariate_names"):
+        lines.append("- Covariates: " + ", ".join(manifest["covariate_names"]))
+    if "pca" in manifest:
+        options = cfg["pca"]
+        lines.append(f"- BLINK2 estimated {options['count']} PCs ({options['method']}, PCA MAF floor {options['grm_maf']}). See [PCA diagnostics](results/ancestry.qc.json).")
     for warning in manifest["warnings"]:
         lines.append("- " + warning)
     for batch in manifest.get("gwas_batches", []):
         traits = ", ".join(batch["traits"])
         lines.append(f"- The GWAS block limit for {traits} started at {batch['initial_cycle_size']} SNPs and finished at {batch['cycle_size']} SNPs.")
         for event in batch["cycle_size_reductions"]:
-            lines.append(f"  - In iteration {event['iteration']}, BLINK_c resumed at SNP {event['next_snp']} with a smaller block ({event['from']} to {event['to']} SNPs).")
+            lines.append(f"  - In iteration {event['iteration']}, BLINK2 resumed at SNP {event['next_snp']} with a smaller block ({event['from']} to {event['to']} SNPs).")
     losses = sorted({change for source in context["sources"] for change in source["information_changes"]})
     for loss in losses:
         lines.append(f"- Genotype conversion recorded `{loss}`.")

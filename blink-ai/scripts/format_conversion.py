@@ -1,7 +1,7 @@
-"""Validated BLINK_c format conversion through legacy bit planes.
+"""Validated BLINK2 format conversion through legacy bit planes.
 
 Python handles metadata, preflight, genotype checksums and process control.
-Native BLINK_c imports hardcalls; blinkc-export writes target genotypes in C.
+Native BLINK2 imports hardcalls; BLINK2 export writes target genotypes in C.
 """
 import csv
 from functools import lru_cache
@@ -114,13 +114,13 @@ def validate_metadata(samples, variants):
         for key in SAMPLE_HEADER:
             value = sample[key]
             require(isinstance(value, str) and value and not re.search(r"\s", value), "Empty/whitespace sample field: " + key)
-            require(len(value.encode("utf-8")) <= 80, "Sample field too long for legacy BLINK_c")
+            require(len(value.encode("utf-8")) <= 80, "Sample field too long for legacy BLINK2")
     for row in variants:
         require(row["snp_id"] not in ("", ".") and not re.search(r"\s", row["snp_id"]), "Invalid marker ID")
-        require(len(row["snp_id"].encode("utf-8")) <= 80, "Marker ID too long for legacy BLINK_c")
+        require(len(row["snp_id"].encode("utf-8")) <= 80, "Marker ID too long for legacy BLINK2")
         require(row["chromosome"] and not re.search(r"\s", row["chromosome"]), "Invalid chromosome")
-        require(len(row["chromosome"].encode("utf-8")) <= 80, "Chromosome label too long for legacy BLINK_c")
-        require(0 < int(row["position"]) <= 2147483646, "Position outside supported 32-bit BLINK_c range")
+        require(len(row["chromosome"].encode("utf-8")) <= 80, "Chromosome label too long for legacy BLINK2")
+        require(0 < int(row["position"]) <= 2147483646, "Position outside supported 32-bit BLINK2 range")
         require(row["ref"] in "ACGT" and len(row["ref"]) == 1 and row["alt"] in "ACGT"
                 and len(row["alt"]) == 1 and row["ref"] != row["alt"], "Only biallelic A/C/G/T SNPs are supported")
         require(len(row["cm"]) <= 30 and not re.search(r"\s", row["cm"]), "Invalid genetic distance")
@@ -200,7 +200,7 @@ def scan_plink(prefix):
     require(len({(row[0], row[1]) for row in fam}) == len(fam), "Duplicate PLINK FID/IID")
     bim = [line.split() for line in ext(prefix, ".bim").read_text(encoding="utf-8").splitlines() if line.strip()]
     require(bim and all(len(row) == 6 for row in bim), "PLINK .bim needs six columns")
-    # Existing BLINK_c counts A1. Canonical ALT is A1, encoding REF is A2.
+    # Existing BLINK2 counts A1. Canonical ALT is A1, encoding REF is A2.
     variants = [variant(row[1], row[0], row[3], row[5], row[4], row[2]) for row in bim]
     digest = hashlib.sha256()
     size = (len(samples) + 3) // 4
@@ -279,8 +279,9 @@ def legacy_blink_metadata(prefix):
     return samples_from_ids(ids), variants
 
 
-def blink_digest(prefix, n, m):
-    digest = hashlib.sha256()
+def blink_digest(prefix, n, m, digest=None):
+    if digest is None:
+        digest = hashlib.sha256()
     words = (n + 63) // 64
     lookup = bit_plane_codes()
     residue = n % 64
@@ -409,6 +410,16 @@ def canonical_inf(prefix, samples, variants):
             handle.write("\t".join((row["chromosome"], row["position"], row["snp_id"], row["ref"], row["alt"], ".", ".", ".", "GT")) + "\n")
 
 
+def write_provenance(output, signature, synthetic, changes):
+    runner.write_json(ext(output, ".conversion-meta.json"), {
+        "schema_version": "1", "genotype_sha256": signature,
+        "samples_sha256": runner.sha256_file(ext(output, ".samples.tsv")),
+        "variants_sha256": runner.sha256_file(ext(output, ".variants.tsv")),
+        "synthetic_alleles": synthetic, "information_changes": changes,
+        "reference_status": "Encoding orientation; genomic reference not independently verified",
+    })
+
+
 def convert(input_prefix, input_format, output_format, output_dir, samples_path=None, alleles_path=None,
             allow_synthetic=False, allow_lossy=False):
     started = time.perf_counter()
@@ -423,13 +434,8 @@ def convert(input_prefix, input_format, output_format, output_dir, samples_path=
 
     require(output_format in FORMATS, "Unknown output format")
     environment = runner.inspect_environment()
-    require(environment["ready"], "Native BLINK_c prerequisites unavailable")
-    manifest = runner.load_manifest()
-    tools = [x for x in manifest.get("conversion_tools", []) if x["system"] == environment["host"]["system"]
-             and x["architecture"] == environment["host"]["architecture"]]
-    require(len(tools) == 1, "The native conversion executable is unavailable for this platform")
-    native = runner.bundled_path(runner.SKILL_ROOT, tools[0]["path"])
-    require(runner.sha256_file(native) == tools[0]["sha256"], "Native converter hash mismatch")
+    require(environment["ready"], "Native BLINK2 prerequisites unavailable")
+    native = environment["engine"]["resolved_path"]
     data = inspect_input(input_prefix, input_format, samples_path, alleles_path, allow_synthetic, allow_lossy)
     checkpoint("environment_and_input_validation")
     root = Path(output_dir).resolve()
@@ -442,7 +448,7 @@ def convert(input_prefix, input_format, output_format, output_dir, samples_path=
               "output_prefix": str(root / "output/data"), "sample_count": len(data["samples"]), "marker_count": len(data["variants"]),
               "genotype_sha256": data["genotype_sha256"], "information_changes": data["information_changes"],
               "synthetic_alleles": data["synthetic_alleles"], "engine_sha256": environment["engine"]["actual_sha256"],
-              "converter_sha256": tools[0]["sha256"], "commands": [],
+              "converter_sha256": environment["engine"]["actual_sha256"], "commands": [],
               "performance": {"execution_model": "sequential_stages", "validation": "all_hardcalls",
                               "timings_seconds": timings}}
     source_files = list(data["files"].values())
@@ -461,7 +467,7 @@ def convert(input_prefix, input_format, output_format, output_dir, samples_path=
             shutil.copyfile(data["files"][suffix], ext(staged, suffix))
         import_prefix = staged
         if input_format in ("vcf", "vcf_gz"):
-            execute([native, "--normalize-vcf", ext(staged, SUFFIXES[input_format][0]), work / "normalized.vcf"],
+            execute([native, "normalize-vcf", ext(staged, SUFFIXES[input_format][0]), work / "normalized.vcf"],
                     work, "normalize_vcf", report["commands"])
             import_prefix = work / "normalized"
         if input_format == "numeric":
@@ -469,7 +475,7 @@ def convert(input_prefix, input_format, output_format, output_dir, samples_path=
                 for line in source:
                     target.write(" ".join(line.split()) + "\n")
         if input_format == "hapmap":
-            execute([native, "--normalize-hapmap", ext(staged, ".hmp"), work / "normalized.hmp"], work, "normalize_hapmap", report["commands"])
+            execute([native, "normalize-hapmap", ext(staged, ".hmp"), work / "normalized.hmp"], work, "normalize_hapmap", report["commands"])
             shutil.copyfile(work / "normalized.hmp", ext(staged, ".hmp"))
         hub = work / "hub"
         if input_format == "blink":
@@ -480,10 +486,10 @@ def convert(input_prefix, input_format, output_format, output_dir, samples_path=
                      "numeric": ["--numeric"], "hapmap": ["--hapmap"]}[input_format]
             if input_format in ("vcf", "vcf_gz"):
                 flags = ["--vcf", "--uvcf"]
-            execute([environment["engine"]["resolved_path"], "--file", import_prefix, "--out", hub, *flags, "--compress", "--noimp"], work, "import", report["commands"])
+            execute([native, "import", "--file", import_prefix, "--out", hub, *flags, "--noimp"], work, "import", report["commands"])
         checkpoint("staging_and_native_import")
         ns, nm = len(data["samples"]), len(data["variants"])
-        require(blink_digest(hub, ns, nm) == data["genotype_sha256"], "BLINK_c import changed hardcalls; conversion rejected")
+        require(blink_digest(hub, ns, nm) == data["genotype_sha256"], "BLINK2 import changed hardcalls; conversion rejected")
         checkpoint("import_hardcall_validation")
         write_tsv(ext(hub, ".samples.tsv"), SAMPLE_HEADER, data["samples"])
         write_tsv(ext(hub, ".variants.tsv"), VARIANT_HEADER, data["variants"])
@@ -499,17 +505,11 @@ def convert(input_prefix, input_format, output_format, output_dir, samples_path=
             for suffix in (*SUFFIXES["blink"], ".inf"):
                 shutil.copyfile(ext(hub, suffix), ext(output, suffix))
         else:
-            execute([native, hub, ext(hub, ".samples.tsv"), ext(hub, ".variants.tsv"), output_format, output, str(nm)], work, "export", report["commands"])
+            execute([native, "export", hub, ext(hub, ".samples.tsv"), ext(hub, ".variants.tsv"), output_format, output, str(nm)], work, "export", report["commands"])
         checkpoint("native_export")
         write_tsv(ext(output, ".samples.tsv"), SAMPLE_HEADER, data["samples"])
         write_tsv(ext(output, ".variants.tsv"), VARIANT_HEADER, data["variants"])
-        runner.write_json(ext(output, ".conversion-meta.json"), {
-            "schema_version": "1", "genotype_sha256": data["genotype_sha256"],
-            "samples_sha256": runner.sha256_file(ext(output, ".samples.tsv")),
-            "variants_sha256": runner.sha256_file(ext(output, ".variants.tsv")),
-            "synthetic_alleles": data["synthetic_alleles"], "information_changes": data["information_changes"],
-            "reference_status": "Encoding orientation; genomic reference not independently verified",
-        })
+        write_provenance(output, data["genotype_sha256"], data["synthetic_alleles"], data["information_changes"])
         checked = inspect_input(output, output_format)
         require(checked["genotype_sha256"] == data["genotype_sha256"], "Output hardcalls differ from input")
         require(checked["samples"] == data["samples"] and checked["variants"] == data["variants"], "Output metadata differ from input")

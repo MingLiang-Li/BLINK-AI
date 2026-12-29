@@ -10,7 +10,7 @@ Copy the complete `blink-ai` directory into the skills directory in your project
 
 Start a new session in that project and ask, “Use BLINK-AI to check my environment and prepare an analysis for my data.”
 
-The dual-platform package includes native executables for Apple silicon macOS and x86-64 Windows. Install Python 3.9 or later and R. The setup command prepares a project-local R library, installs `jsonlite` when missing, and loads the bundled GAPIT plotting and simulation functions.
+The package includes BLINK2 2.2.1 for Windows x86-64, Linux x86-64 and macOS 11+ on Apple silicon or Intel. From the extracted ZIP, run `python install_BLINK_AI.py --host codex --project ../my-project` to verify file hashes and set Unix execute permissions. With a manual copy, use `chmod +x blink-ai/bin/*/blink2` on Unix if needed. Install Python 3.9 or later and R. The setup command prepares a project-local R library, installs `jsonlite` when missing, and loads the bundled GAPIT plotting and simulation functions.
 
 ```bash
 python3 "SKILL_DIR/scripts/blinkc_runner.py" setup-environment --project-root .

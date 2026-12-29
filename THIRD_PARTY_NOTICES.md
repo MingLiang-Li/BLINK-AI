@@ -2,7 +2,7 @@
 
 ## BLINK
 
-BLINK-AI includes BLINK_c executables for genome-wide association analysis. Author credits appear in the executable's startup banner. The native conversion executable supports genotype import, export, and preparation.
+BLINK-AI includes BLINK2 executables for genome-wide association analysis. Author credits appear in the executable's startup banner. A single executable per platform handles import, export, preparation, QC, PCA and association testing. See the [BLINK2 notices](blink-ai/references/blink2/THIRD_PARTY.md) and [zlib license](blink-ai/references/blink2/ZLIB-LICENSE.txt).
 
 Written by: Mingliang Li. Designed by: You Tang, Meng Huang, Zhiwu Zhang.
 

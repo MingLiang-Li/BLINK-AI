@@ -2,5 +2,4 @@
 *.zip -text
 *.gz -text
 *.exe -text
-blink-ai/bin/*/blink -text
-blink-ai/bin/*/blinkc-export -text
+blink-ai/bin/*/blink2 -text

@@ -1,6 +1,6 @@
 ---
 name: blink-ai
-description: Run and interpret genome-wide association studies with BLINK_c. Convert and merge genotype datasets, check sample alignment and quality, diagnose failures, and use the bundled GAPIT functions for phenotype simulation and plotting.
+description: Run and interpret genome-wide association studies with BLINK2. Convert and merge genotype datasets, audit missingness, HWE and LD, compute principal components, check sample alignment and quality, diagnose failures, and use the bundled GAPIT functions for phenotype simulation and plotting.
 ---
 
 # BLINK-AI
@@ -8,6 +8,12 @@ description: Run and interpret genome-wide association studies with BLINK_c. Con
 Use this skill in a host that can run local Python, R, and native programs. See [installation](INSTALL.md) for supported platforms and prerequisites.
 
 For first use, read the [usage guide](references/usage.md). Use the user's input files and store generated data, plots, and reports in the analysis project. The skill contains runtime resources only.
+
+## BLINK2 2.2.1
+
+For reusable merged data, use `merge` on numbered chunks before QC. For standalone filtering and diagnostics read [native QC](references/blink2/QC.md) and run `qc --help`. Check the exit code and completed QC JSON. For a standard GWAS use the JSON workflow below. Compute PCs only when requested, using `pca.count`. Check for overlap with supplied covariates. Use the [native manual](references/blink2/PARAMETERS.md) to distinguish engine flags from supported JSON options.
+
+Report unavailable tests per trait. Keep paired NA rows in the full table and use valid tests for multiple testing. Use the negative of `log10_p` for peak height, including when raw P underflows.
 
 ## Analysis workflow
 
@@ -48,7 +54,7 @@ Keep the metadata sidecars with converted files. When known allele labels are un
 
 ## References
 
-- [BLINK_c input and output contract](references/engine-contract.md)
+- [BLINK2 input and output contract](references/engine-contract.md)
 - [Evaluation scenarios](evals/README.md)
 - [Feedback reporting and issue tracking](references/feedback.md)
 - [Conversion performance and resource use](references/performance.md)

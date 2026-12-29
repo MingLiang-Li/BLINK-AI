@@ -22,14 +22,14 @@
       "behavior": "VCF text/gzip; normalized in C before import"
     },
     {
-      "flag": "--multi",
+      "flag": "merge",
       "config": "input.layout",
       "behavior": "C merges complete binary chunks before one genome-wide GWAS"
     },
     {
-      "flag": "--gwas",
+      "flag": "gwas",
       "config": "run/analyze command",
-      "behavior": "Actual BLINK_c computation"
+      "behavior": "Actual BLINK2 computation"
     },
     {
       "flag": "--glm",
@@ -44,7 +44,7 @@
     {
       "flag": "--cycle_size",
       "config": "engine.cycle_size",
-      "behavior": "Positive integer, initial SNPs per GWAS block. Default 2000. BLINK_c halves the effective block size and resumes at the current SNP on a cycle-buffer error."
+      "behavior": "Positive integer, initial SNPs per GWAS block. Default 2000. BLINK2 halves the effective block size and resumes at the current SNP on a cycle-buffer error."
     },
     {
       "flag": "--max_loop",
@@ -82,7 +82,7 @@
       "behavior": "Select samples by ID and retain matching metadata"
     },
     {
-      "flag": "--compress/--recode",
+      "flag": "import/export",
       "config": "convert command",
       "behavior": "Convert genotype formats while preserving metadata and hard calls"
     },
@@ -90,24 +90,40 @@
       "flag": "--noimp",
       "config": "convert / qc.genotype_missing",
       "behavior": "Conversion preserves missingness; GWAS rejects remaining missing calls; optional explicit C mode imputation"
+    },
+    {
+      "flag": "--pca",
+      "config": "pca.count / pca.method",
+      "behavior": "Append genotype PCs to covariates. Count 0 (default) disables PCA. Choose exact or approx."
+    },
+    {
+      "flag": "--grm-maf",
+      "config": "pca.grm_maf",
+      "behavior": "PCA-only frequency filter, default 0.05"
+    },
+    {
+      "flag": "--threads/--memory",
+      "config": "pca.threads / pca.memory_mb",
+      "behavior": "QC worker and workspace limits for the PCA stage"
+    },
+    {
+      "flag": "qc",
+      "config": "qc command",
+      "behavior": "Standalone missingness, frequency, HWE, LD, PCA and filtering. See references/blink2/QC.md."
     }
   ],
   "unavailable": [
     {
-      "flag": "--pca",
-      "reason": "Compile-time disabled in this build; supply precomputed PCs as covariates"
-    },
-    {
       "flag": "--parallel",
-      "reason": "Recognized but main resets it to zero"
+      "reason": "GWAS is serial. Import and QC have separate worker pools."
     },
     {
       "flag": "--host/--device",
-      "reason": "Only consumed in disabled GPU branches; no working GPU path"
+      "reason": "GPU execution unavailable"
     },
     {
       "flag": "--phe/--impute",
-      "reason": "Not parsed by this source; use phenotype.path and explicit missing policy"
+      "reason": "Use phenotype.path and explicit missing policy"
     }
   ],
   "limits": {

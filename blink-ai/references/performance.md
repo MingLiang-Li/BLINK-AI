@@ -1,8 +1,8 @@
 # Conversion performance and resource use
 
-The `convert` command executes sequential stages. Python checks the input structure, metadata, and all hard calls. The native executables normalize and import the genotype data, then export the requested format. The workflow also verifies the imported BLINK data, the final hard calls and metadata, and the file hashes.
+The `convert` command executes sequential stages. Python checks the input structure, metadata, and all hard calls. BLINK2 normalize and import the genotype data, then export the requested format. The workflow also verifies the imported BLINK data, the final hard calls and metadata, and the file hashes.
 
-The current command uses one conversion process at a time and provides no worker-count or GPU option for an individual file. Setting a GWAS `engine.cycle_size` configures GWAS scanning. It does not select conversion worker counts.
+Each import uses the BLINK2 automatic conversion worker budget. The runner processes chunks sequentially. See [native resources](blink2/PARAMETERS.md) for direct import controls. Setting a GWAS `engine.cycle_size` configures GWAS scanning. It does not select conversion worker counts.
 
 ## Inspect elapsed time
 

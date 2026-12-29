@@ -23,11 +23,23 @@ Read the [GWAS R template](../assets/templates/BLINK_AI_GWAS_template.R) before 
 
 For `input.layout="multi"`, put the chunks in one directory with unique leading numbers, for example `001_chr1.vcf` and `002_chr2.vcf`. Use the same sample IDs and order in every chunk and unique SNP IDs across chunks. BLINK-AI applies quality control to each chunk and merges the retained data before scanning the genome.
 
+## Principal components
+
+PCA is off by default. To estimate two PCs from the merged, prepared genotypes and append them to the covariate matrix, add the following JSON section.
+
+~~~json
+"pca": {"count": 2, "method": "exact", "grm_maf": 0.05, "threads": 2}
+~~~
+
+Use `exact` (default) or `approx`. Windows and Linux exact PCA support up to 2,048 samples in this build. The PCA-only MAF filter defaults to 0.05 and accepts 0.01 to 0.5. It leaves the association marker list unchanged. Optional `threads` and `memory_mb` bound the QC stage. Inspect `results/ancestry.eigenval`, `results/ancestry.eigenvec` and `results/ancestry.qc.json`, including the approximate residual. Sample FID/IID and row order must match the prepared input. The full design is checked per trait.
+
+This stage sees the genotypes after any explicitly selected mode imputation. For original missingness reports or LD-pruned PCA, use [standalone QC](blink2/QC.md) on missing-preserving data before preparation. Avoid adding the same PCs twice.
+
 ## GWAS block size
 
 Set `engine.cycle_size` to a positive integer. The default initial limit is 2,000 SNPs per block. The effective size is capped by the number of SNPs remaining in the scan.
 
-If BLINK_c cannot reserve block workspace or the block exceeds the index range, it halves the effective size, rounds down, and resumes at the current SNP in the same process. Subsequent blocks, iterations, and traits use the reduced limit. The minimum is one SNP. The native log, report, and `gwas_batches` entries in `manifest.json` show the reductions.
+If BLINK2 cannot reserve block workspace or the block exceeds the index range, it halves the effective size, rounds down, and resumes at the current SNP in the same process. Subsequent blocks, iterations, and traits use the reduced limit. The minimum is one SNP. The native log, report, and `gwas_batches` entries in `manifest.json` show the reductions.
 
 ## R environment and plotting
 
@@ -46,7 +58,7 @@ Set `simulation.enabled=true` and omit `phenotype.path` to simulate a quantitati
 ## Results
 
 - `report.md` and `report.html` summarize the analysis and link to results and plots.
-- `results/gwas.tsv` contains per-SNP P values, MAF, and coordinates. `results/adjusted.tsv` adds Bonferroni-adjusted P values, BH-adjusted P values, and the significance flag. `results/significant.tsv` contains the flagged SNPs.
+- `results/gwas.tsv` contains per-SNP P values, log10(P), MAF, and coordinates. Paired NA tests remain visible with NA adjusted values and flags. Only valid tests contribute to per-trait corrections and plots. `results/adjusted.tsv` adds Bonferroni-adjusted P values, BH-adjusted P values, and the significance flag. `results/significant.tsv` contains the flagged SNPs.
 - `plots/` contains Manhattan and QQ PDFs for each trait. `results/traits.json` maps plot names to trait labels and records sample counts.
 - `manifest.json` records status, commands, executable and output hashes, and block-size changes. `context.json` records input identity, alignment, chromosome mapping, and QC. The run retains the resolved configuration and R template for reproducibility.
 - Simulated analyses also produce phenotype, causal SNP, effect component, and evaluation tables under `simulation/`.

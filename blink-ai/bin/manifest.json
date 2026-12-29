@@ -1,41 +1,43 @@
 {
-  "schema_version": "1",
-  "package_version": "0.2.9",
+  "schema_version": "2",
+  "package_version": "0.3.0",
   "distribution": "release",
   "engines": [
     {
+      "system": "Linux",
+      "architecture": "x86_64",
+      "path": "bin/linux-x86_64/blink2",
+      "sha256": "92b259531431f5633becdf1271a9765560ddfbca60fce4a889832a6c7147d7a3",
+      "bytes": 737712,
+      "id": "linux-x86_64-blink2",
+      "version": "2.2.1"
+    },
+    {
       "system": "Darwin",
       "architecture": "arm64",
-      "path": "bin/macos-arm64/blink",
-      "sha256": "97b9c1b2f6113d788942eb73f93f2ed0ffdde055da49692b2564ea080284f773",
-      "bytes": 210120,
-      "id": "macos-arm64-blink"
+      "path": "bin/macos-arm64/blink2",
+      "sha256": "75079811413c8ad5b1ee1c8c1133ddd5782fb92cb64d561c002b0339c5213db9",
+      "bytes": 450248,
+      "id": "macos-arm64-blink2",
+      "version": "2.2.1"
+    },
+    {
+      "system": "Darwin",
+      "architecture": "x86_64",
+      "path": "bin/macos-x86_64/blink2",
+      "sha256": "b9e5cbb9be7d93a8fe0a2077ff6f1555af5488b83e6b0296f3b945f69cc84078",
+      "bytes": 437420,
+      "id": "macos-x86_64-blink2",
+      "version": "2.2.1"
     },
     {
       "system": "Windows",
       "architecture": "x86_64",
-      "path": "bin/windows-x86_64/blink.exe",
-      "sha256": "dd19f88f2f44b936a15edd9c94dc9f0620a455c0ee46a5c0cca591ef2eda51ee",
-      "bytes": 311808,
-      "id": "windows-x86_64-blink"
-    }
-  ],
-  "conversion_tools": [
-    {
-      "system": "Darwin",
-      "architecture": "arm64",
-      "path": "bin/macos-arm64/blinkc-export",
-      "sha256": "b686e1eb60663b0c9db50b9b7fe8728f9de1b8a5504a197493f51a20d8b9f482",
-      "bytes": 72560,
-      "id": "macos-arm64-blinkc-export"
-    },
-    {
-      "system": "Windows",
-      "architecture": "x86_64",
-      "path": "bin/windows-x86_64/blinkc-export.exe",
-      "sha256": "9160095799db72c22efcc9ce9757884524011fd0382a7789511ab206f64a2efa",
-      "bytes": 178688,
-      "id": "windows-x86_64-blinkc-export"
+      "path": "bin/windows-x86_64/blink2.exe",
+      "sha256": "38c7a2b2a474ced02bcc576b5c2afd47e890b42363eda74f666cd41b65010b5a",
+      "bytes": 1006051,
+      "id": "windows-x86_64-blink2",
+      "version": "2.2.1"
     }
   ]
 }

@@ -1,6 +1,6 @@
 # Using BLINK-AI
 
-BLINK-AI is a domain skill for an agent with access to your project and local programs. The agent turns your request into a checked analysis; BLINK_c performs conversion, merging, and association testing. R and the bundled GAPIT functions handle phenotype simulation, plots, and result summaries.
+BLINK-AI is a domain skill for an agent with access to your project and local programs. The agent turns your request into a checked analysis; BLINK2 performs conversion, merging, and association testing. R and the bundled GAPIT functions handle phenotype simulation, plots, and result summaries.
 
 ## Install and check
 
@@ -20,7 +20,7 @@ The GitHub repository also includes `install_BLINK_AI.py`. From the repository d
 python3 install_BLINK_AI.py --host codex --project ../my-project
 ```
 
-Use `--host claude`, `--host trae`, or `--host all` as needed. For Windows commands, replace `python3` with `python` or `py -3`. The same skill folder contains both macOS ARM64 and Windows x86-64 binaries; the runner selects the matching platform.
+Use `--host claude`, `--host trae`, or `--host all` as needed. For Windows commands, replace `python3` with `python` or `py -3`. The same skill folder contains macOS ARM64 and Intel, Linux x86-64 and Windows x86-64 binaries; the runner selects the matching platform.
 
 In the commands below, replace `SKILL_DIR` with the installed folder. Run them from your analysis project:
 
@@ -86,11 +86,22 @@ Set the input to a directory with `"layout": "multi"`. Every chunk must use the 
 
 This is a configuration excerpt. BLINK-AI converts and filters each chunk, merges the retained data, then runs one genome-wide model. It does not fit a separate conditional model to each chunk.
 
+### Merge and inspect genotypes without phenotypes
+
+Run these commands from the extracted demo directory containing `vcf_split_iid`. Use a fresh output directory and QC prefix.
+
+~~~bash
+python3 "SKILL_DIR/scripts/blinkc_runner.py" merge --from vcf_gz --input vcf_split_iid --output-dir merged
+python3 "SKILL_DIR/scripts/blinkc_runner.py" qc --file merged/output/data --out filtered --missing --freq --hardy --maf 0.01 --make-blink
+~~~
+
+Check `merged/merge.json` and `filtered.qc.json`. The first step preserves missing calls and checks every genotype. When binary chunks carry missing-call trailers, the runner streams the validated marker planes with a single final trailer because native binary merge rejects those chunks. The merge record identifies the method. The second writes QC reports and a new dataset. To analyze that dataset, set `input.format` to `blink` and `input.path` to the `filtered` prefix. The standard run still applies its configured QC. Review [QC options](blink2/QC.md) for founder, chromosome and LD rules.
+
 ### Tune the native model
 
 Use `engine.model="GLM"` for the initial covariate-adjusted scan. BLINK also exposes iteration limits, bin sizes, candidate limits, prior SNPs, covariate handling, and the internal screening cutoff. Run `parameters` or read the [parameter catalogue](parameters.md) for the effective behavior of every supported setting.
 
-`engine.cycle_size` starts at 2000. When a recoverable block workspace allocation fails, BLINK_c halves the effective block size, rounds down, and retries the unfinished block in the same process. This mechanism does not recover an operating-system process kill or every possible allocation failure.
+`engine.cycle_size` starts at 2000. When a recoverable block workspace allocation fails, BLINK2 halves the effective block size, rounds down, and retries the unfinished block in the same process. This mechanism does not recover an operating-system process kill or every possible allocation failure.
 
 ## Convert formats
 
@@ -129,14 +140,14 @@ Save the configuration in the analysis project and run it with the standard `run
 | File | Use |
 |---|---|
 | `report.html`, `report.md` | Start here for the analysis summary and linked outputs. |
-| `results/gwas.tsv` | All tested SNPs, P values, MAF, coordinates, and traits. |
+| `results/gwas.tsv` | All retained SNPs, P values, log10(P), MAF, coordinates, and traits. |
 | `results/adjusted.tsv`, `results/significant.tsv` | Per-trait Bonferroni and BH correction; selected significant SNPs. |
 | `plots/` | GAPIT Manhattan (`Oceanic`) and QQ (`rainbow`) PDFs. |
 | `manifest.json`, `context.json` | Status, exact commands, hashes, sample alignment, QC, and block reductions. |
 | `results/plotting.json`, `results/R-session.json` | Plot function provenance and R environment. |
 | `logs/` | Stage output and failure details. |
 
-P values indicate association under the fitted model. The native result does not provide effect estimates, standard errors, effect alleles, or variance explained. Precomputed PCs can be supplied; this workflow does not estimate PCs or run GPU or multithreaded native analysis.
+P values indicate association under the fitted model. The native result does not provide effect estimates, standard errors, effect alleles, or variance explained. Supply precomputed PCs or request BLINK2 PCA. Conversion and QC support multiple workers. Association testing runs serially on CPU.
 
 For an error, ask:
 

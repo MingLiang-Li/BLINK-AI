@@ -5,14 +5,16 @@ blink_load_gapit <- function(skill) {
   for (name in c("GAPIT.Pruning.R", "GAPIT.Phenotype.Simulation.R", "GAPIT.Manhattan.R", "GAPIT.QQ.R")) {
     code <- paste(readLines(file.path(path,name),warn=FALSE),collapse="\n")
     if (name=="GAPIT.QQ.R") {
+      code <- sub("log.P.values <- -log10(P.values)", "log.P.values <- -sort(native_log_p)",code,fixed=TRUE)
       old <- "lambda.estimated=median(P.values)/median(p_value_quantiles)"
       stopifnot(grepl(old,code,fixed=TRUE))
-      code <- sub(old,"lambda.estimated=median(stats::qchisq(P.values,1,lower.tail=FALSE))/stats::qchisq(0.5,1)",code,fixed=TRUE)
+      code <- sub(old,"lambda.estimated=median(stats::qchisq(native_log_p*log(10),1,lower.tail=FALSE,log.p=TRUE))/stats::qchisq(0.5,1)",code,fixed=TRUE)
     }
     if (name=="GAPIT.Manhattan.R") {
+      code <- sub("GI.MP[,3] <-  -log10(GI.MP[,3])", "GI.MP[,3] <- -native_log_p[GI.MP[,5]]",code,fixed=TRUE)
       old <- "FDRcutoff=-log10(cutOff*index_fdr/numMarker)"
       stopifnot(grepl(old,code,fixed=TRUE))
-      code <- sub(old,"bh_pass=GI.MP[,3][stats::p.adjust(GI.MP[,3],method='BH')<=cutOff]; FDRcutoff=if(length(bh_pass)) -log10(max(bh_pass)) else NA_real_",code,fixed=TRUE)
+      code <- sub(old,"bh_pass=native_log_p[GI.MP[,5]][stats::p.adjust(GI.MP[,3],method='BH')<=cutOff]; FDRcutoff=if(length(bh_pass)) -max(bh_pass) else NA_real_",code,fixed=TRUE)
       code <- gsub("graphics::abline(h=FDRcutoff,col=\"forestgreen\",lty=2)","if(is.finite(FDRcutoff)) graphics::abline(h=FDRcutoff,col=\"forestgreen\",lty=2)",code,fixed=TRUE)
       # Keep matrix dimensions with a single retained SNP, and keep valid P=1 tests.
       code <- gsub(",]",",,drop=FALSE]",code,fixed=TRUE)
@@ -43,40 +45,49 @@ blink_simulate <- function(root,cfg,context,gapit) {
 }
 
 blink_summarize <- function(root,cfg,context,gapit) {
-  raw <- read.delim(file.path(root,"results/gwas.tsv"),check.names=FALSE,stringsAsFactors=FALSE)
+  raw <- read.delim(file.path(root,"results/gwas.tsv"),check.names=FALSE,stringsAsFactors=FALSE,
+      colClasses=c("character","character","numeric","numeric","numeric","character","character","numeric"),
+      na.strings="NA",quote="")
   traits <- jsonlite::fromJSON(file.path(root,"results/traits.json"),simplifyVector=FALSE)
   summaries <- list(); adjusted <- list(); evaluations <- list(); plots <- list()
   for (i in seq_along(traits)) {
     set.seed(cfg$report$plot_seed)
-    trait <- traits[[i]]; x <- raw[raw$trait_id==trait$id,,drop=FALSE]; p <- x$p_value
-    x$p_bonferroni <- p.adjust(p,"bonferroni"); x$q_BH <- p.adjust(p,"BH")
+    trait <- traits[[i]]; x <- raw[raw$trait_id==trait$id,,drop=FALSE]; valid <- !is.na(x$p_value)
+    if (!any(valid)) stop(paste("No valid tests for",trait$name))
+    p <- x$p_value[valid]
+    logp <- x$log10_p[valid]
+    x$p_bonferroni <- NA_real_
+    x$q_BH <- NA_real_
+    x$p_bonferroni[valid] <- p.adjust(p,"bonferroni")
+    x$q_BH[valid] <- p.adjust(p,"BH")
     x$significant <- if(cfg$report$multiple_testing=="BH") x$q_BH<=cfg$report$alpha else x$p_bonferroni<=cfg$report$alpha
-    # P=0 underflow stays zero in data. Only graph input is clamped, avoiding loss of strongest hits.
+    # Supply the native logarithms to the two plot functions for extreme tails.
     pp <- pmax(p,.Machine$double.xmin)
-    lambda <- median(qchisq(pp,1,lower.tail=FALSE))/qchisq(.5,1)
-    codes <- vapply(as.character(x$chromosome),function(chr) as.numeric(context$chromosome_codes[[chr]]),0.0)
+    gapit$native_log_p <- logp
+    lambda <- median(qchisq(logp*log(10),1,lower.tail=FALSE,log.p=TRUE))/qchisq(.5,1)
+    codes <- vapply(as.character(x$chromosome[valid]),function(chr) as.numeric(context$chromosome_codes[[chr]]),0.0)
     old <- getwd();setwd(file.path(root,"plots"))
     tryCatch({
-      gapit$GAPIT.Manhattan(GI.MP=data.frame(CHR=codes,BP=x$position,P=pp),name.of.trait=trait$id,
+      gapit$GAPIT.Manhattan(GI.MP=data.frame(CHR=codes,BP=x$position[valid],P=pp),name.of.trait=trait$id,
           cutOff=cfg$report$alpha,DPP=cfg$report$plot_dpp,plot.style="Oceanic")
       gapit$GAPIT.QQ(P.values=pp,name.of.trait=trait$id,DPP=cfg$report$plot_dpp,plot.style="rainbow")
     },finally=setwd(old))
     stopifnot(file.rename(file.path(root,"plots",paste0("GAPIT.Association.Manhattan_Geno.",trait$id,".pdf")),file.path(root,"plots",paste0(trait$id,"_manhattan.pdf"))))
     stopifnot(file.rename(file.path(root,"plots",paste0("GAPIT.Association.QQ.",trait$id,".pdf")),file.path(root,"plots",paste0(trait$id,"_qq.pdf"))))
-    summaries[[i]] <- list(id=trait$id,name=trait$name,samples=trait$observed_samples,markers=nrow(x),
-        significant=sum(x$significant),minimum_p=min(p),lambda_gc=lambda,zero_p_values=sum(p==0))
+    summaries[[i]] <- list(id=trait$id,name=trait$name,samples=trait$observed_samples,markers=sum(valid),unavailable=sum(!valid),max_neg_log10_p=-min(logp),
+        significant=sum(x$significant,na.rm=TRUE),minimum_p=min(p),lambda_gc=lambda,zero_p_values=sum(p==0))
     adjusted[[i]] <- x
     plots[[i]] <- list(trait=trait$name,id=trait$id,manhattan=paste0(trait$id,"_manhattan.pdf"),qq=paste0(trait$id,"_qq.pdf"))
     if(cfg$simulation$enabled) {
       truth <- read.delim(file.path(root,"simulation/truth.tsv"),stringsAsFactors=FALSE)$snp_id
-      hit <- x$snp_id[x$significant];tp <- sum(hit %in% truth);fp <- length(hit)-tp
+      hit <- x$snp_id[which(x$significant)];tp <- sum(hit %in% truth);fp <- length(hit)-tp
       evaluations[[i]] <- data.frame(trait=trait$name,true_qtn=length(truth),discoveries=length(hit),TP=tp,FP=fp,
           FN=length(truth)-tp,power=tp/length(truth),FDP=if(length(hit)) fp/length(hit) else 0)
     }
   }
   all <- do.call(rbind,adjusted)
   write.table(all,file.path(root,"results/adjusted.tsv"),sep="\t",quote=FALSE,row.names=FALSE)
-  write.table(all[all$significant,,drop=FALSE],file.path(root,"results/significant.tsv"),sep="\t",quote=FALSE,row.names=FALSE)
+  write.table(all[which(all$significant),,drop=FALSE],file.path(root,"results/significant.tsv"),sep="\t",quote=FALSE,row.names=FALSE)
   jsonlite::write_json(list(traits=summaries,correction_scope="per_trait"),file.path(root,"results/summary.json"),auto_unbox=TRUE,pretty=TRUE,digits=16)
   jsonlite::write_json(list(provider="GAPIT",manhattan_function="GAPIT.Manhattan",manhattan_style="Oceanic",
       qq_function="GAPIT.QQ",qq_style="rainbow",traits=plots),file.path(root,"results/plotting.json"),auto_unbox=TRUE,pretty=TRUE)

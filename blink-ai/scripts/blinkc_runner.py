@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BLINK-AI native engine prerequisites and legacy GWAS result validation.
+"""BLINK-AI native engine prerequisites and BLINK2 GWAS result validation.
 
 Python 3.9+, standard library only. Environment inspection never executes BLINK.
 """
@@ -8,6 +8,7 @@ import argparse
 import csv
 from datetime import datetime, timezone
 import hashlib
+from itertools import zip_longest
 import json
 import math
 import os
@@ -18,7 +19,7 @@ import struct
 import subprocess
 import sys
 
-VERSION = "0.2.9"
+VERSION = "0.3.0"
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -67,6 +68,13 @@ def binary_metadata(path):
                         data[name_offset:].split(b"\x00", 1)[0].decode("utf-8", errors="replace"))
                 offset += length
             return result
+        if len(header) == 64 and header[:6] == b"\x7fELF\x02\x01":
+            kind, machine = struct.unpack_from("<HH", header, 16)
+            if kind not in (2, 3):
+                raise ValueError("Expected ELF executable or PIE")
+            return {"format": "ELF64", "system": "Linux",
+                    "architecture": {62: "x86_64", 183: "arm64"}.get(machine, "unknown"),
+                    "minimum_os": None, "dynamic_libraries": None}
         if len(header) >= 64 and header[:2] == b"MZ":
             handle.seek(struct.unpack_from("<I", header, 60)[0])
             pe = handle.read(26)
@@ -81,7 +89,7 @@ def binary_metadata(path):
                 "architecture": {0x8664: "x86_64", 0xAA64: "arm64", 0x14C: "x86"}.get(machine, "unknown"),
                 "minimum_os": None, "dynamic_libraries": None,
             }
-    raise ValueError("Unsupported binary format (expected Mach-O64 or PE)")
+    raise ValueError("Unsupported binary format (expected Mach-O64, ELF64 or PE)")
 
 
 def normalized_architecture(machine):
@@ -103,7 +111,7 @@ def load_manifest(root=SKILL_ROOT):
     path = Path(root) / "bin" / "manifest.json"
     with path.open(encoding="utf-8") as handle:
         manifest = json.load(handle)
-    if manifest.get("schema_version") != "1" or not isinstance(manifest.get("engines"), list):
+    if manifest.get("schema_version") != "2" or not isinstance(manifest.get("engines"), list):
         raise ValueError("Unsupported engine manifest schema")
     ids = [item["id"] for item in manifest["engines"]]
     if len(ids) != len(set(ids)):
@@ -199,10 +207,6 @@ def inspect_environment(root=SKILL_ROOT, profile="engine", project_root=None):
         template = Path(root) / "assets/templates/BLINK_AI_GWAS_template.R"
         check("gwas_template", template.is_file(), "Complete canonical GWAS R template required")
         try:
-            entries=[e for e in load_manifest(root).get("conversion_tools",[]) if (e["system"],e["architecture"])==(system,architecture)]
-            if len(entries)!=1:raise ValueError("One native C preparation/conversion tool required; build both native programs")
-            entry=entries[0];native=bundled_path(root,entry["path"]);metadata=binary_metadata(native)
-            check("native_converter",sha256_file(native)==entry["sha256"] and (metadata["system"],metadata["architecture"])==(system,architecture),"C preparation/conversion binary integrity and native platform")
             source=Path(root)/"assets/gapit/SOURCE.json";data=json.loads(source.read_text(encoding="utf-8"))
             check("gapit_sources",all(sha256_file(source.parent/name)==digest for name,digest in data["files"].items()),"Pinned GAPIT functions must match source manifest")
         except (OSError,ValueError,KeyError,TypeError) as exc:
@@ -212,31 +216,41 @@ def inspect_environment(root=SKILL_ROOT, profile="engine", project_root=None):
     return result
 
 
-def iter_gwas_rows(path):
-    """Validate and normalize the legacy table; stream rows for large results."""
+def iter_gwas_rows(path, log_path):
+    """Stream BLINK2's two synchronized tables, including untestable SNPs."""
     seen = set()
-    with Path(path).open(encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        if reader.fieldnames != ["taxa", "chr", "pos", "maf", "p_value"]:
-            raise ValueError("Unexpected GWAS header: " + repr(reader.fieldnames))
-        for line, row in enumerate(reader, 2):
+    with Path(path).open(encoding="utf-8", newline="") as raw, \
+            Path(log_path).open(encoding="utf-8", newline="") as logs:
+        results = csv.reader(raw, delimiter="\t")
+        logarithms = csv.reader(logs, delimiter="\t")
+        if next(results, None) != ["taxa", "chr", "pos", "maf", "p_value"] or \
+                next(logarithms, None) != ["taxa", "log10_p"]:
+            raise ValueError("Unexpected BLINK2 GWAS header")
+        for line, (row, log_row) in enumerate(zip_longest(results, logarithms), 2):
             try:
-                marker = row["taxa"]
-                if not marker or marker in seen or None in row:
-                    raise ValueError("Empty/duplicate marker or malformed row")
-                chromosome, position = int(row["chr"]), int(row["pos"])
-                maf, p_value = float(row["maf"]), float(row["p_value"])
-                if chromosome < 1 or position < 1:
-                    raise ValueError("Nonpositive chromosome or position")
-                if not math.isfinite(maf) or not 0 <= maf <= 0.500001:
-                    raise ValueError("Invalid MAF")
-                if not math.isfinite(p_value) or not 0 <= p_value <= 1:
-                    raise ValueError("Invalid P value")
-            except (TypeError, ValueError, KeyError) as exc:
+                if row is None or log_row is None:
+                    raise ValueError("Different result and log10 P row counts")
+                marker, chrom, pos, frequency, raw_p = row
+                log_marker, raw_log = log_row
+                if not marker or marker in seen or marker != log_marker:
+                    raise ValueError("Empty, duplicate or mismatched marker")
+                chromosome, position, maf = int(chrom), int(pos), float(frequency)
+                if chromosome < 1 or position < 1 or not 0 <= maf <= 0.500001:
+                    raise ValueError("Invalid coordinates or MAF")
+                if raw_p == raw_log == "NA":
+                    p_value = log_p = "NA"
+                else:
+                    p_value, log_p = float(raw_p), float(raw_log)
+                    if not 0 <= p_value <= 1 or not math.isfinite(log_p) or log_p > 0:
+                        raise ValueError("Invalid P or log10 P")
+                    # The ordinary table has seven significant digits and can underflow.
+                    if not math.isclose(p_value, 10 ** log_p, rel_tol=6e-7, abs_tol=5e-324):
+                        raise ValueError("P and log10 P disagree")
+            except ValueError as exc:
                 raise ValueError("Invalid GWAS row %d: %s" % (line, exc)) from exc
             seen.add(marker)
             yield {"snp_id": marker, "chromosome": chromosome, "position": position,
-                   "maf": maf, "p_value": p_value}
+                   "maf": maf, "p_value": p_value, "log10_p": log_p}
     if not seen:
         raise ValueError("GWAS table contains no marker rows")
 
@@ -256,9 +270,17 @@ def write_json(path, value):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["qc"]:
+        env = inspect_environment()
+        if not env["ready"]:
+            raise ValueError("Native BLINK2 prerequisites unavailable")
+        # BLINK2 owns QC argument validation, output collision checks and help.
+        return subprocess.run([env["engine"]["resolved_path"], *argv], check=False).returncode
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("qc", help="Run native BLINK2 QC on BLINK data. See qc --help")
     inspect = sub.add_parser("inspect-environment", help="Inspect prerequisites without starting BLINK")
     inspect.add_argument("--profile", choices=("engine", "gwas"), default="engine")
     inspect.add_argument("--project-root", type=Path, default=Path.cwd())
@@ -289,6 +311,12 @@ def main(argv=None):
     knowledge.add_argument("query")
     conversion = sub.add_parser("convert", help="Convert PLINK/VCF/VCF.gz/Numeric/HapMap/BLINK through native C")
     choices = ("plink", "vcf", "vcf_gz", "numeric", "hapmap", "blink")
+    merge = sub.add_parser("merge", help="Merge numbered chunks to BLINK before QC")
+    merge.add_argument("--from", dest="input_format", choices=choices, required=True)
+    merge.add_argument("--input", type=Path, required=True, help="Directory of numbered genotype chunks")
+    merge.add_argument("--output-dir", type=Path, required=True)
+    merge.add_argument("--allow-lossy", action="store_true")
+    merge.add_argument("--allow-synthetic-alleles", action="store_true")
     conversion.add_argument("--from", dest="input_format", choices=choices, required=True)
     conversion.add_argument("--to", dest="output_format", choices=choices, required=True)
     conversion.add_argument("--input", dest="input_prefix", type=Path, required=True, help="Input file prefix without format suffix")
@@ -341,6 +369,12 @@ def main(argv=None):
         else:result=getattr(analysis_pipeline,args.command)(args.run_dir)
         if args.command=="prepare":result={"samples":len(result["samples"]),"markers":len(result["variants"])}
         print(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False));return 0
+    if args.command == "merge":
+        import analysis_pipeline
+        result = analysis_pipeline.merge(args.input, args.input_format, args.output_dir,
+                                         args.allow_lossy, args.allow_synthetic_alleles)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     if args.command == "convert":
         # Local import avoids loading conversion code for environment-only queries.
         import format_conversion

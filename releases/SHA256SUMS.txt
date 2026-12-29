@@ -1,1 +1,2 @@
 3c188513082a667a71b4a98299734a7aa142c256f986e9a34e1c733ffca89cf0  blink-ai-v0.2.9-macos-arm64-windows-x86_64.zip
+174342f0fc31288497dab1a92f3b3d53c537d461623f7abe7e3aeda2766c2313  blink-ai-v0.3.0-multiplatform.zip

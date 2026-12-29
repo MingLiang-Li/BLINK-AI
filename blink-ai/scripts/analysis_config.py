@@ -1,4 +1,4 @@
-"""Versioned BLINK_c parameter contract and strict analysis configuration."""
+"""Versioned BLINK2 parameter contract and strict analysis configuration."""
 import copy
 import json
 import math
@@ -14,6 +14,7 @@ DEFAULTS = {
                "bin_size": [0.000001], "bin_selection": None,
                "prior": [], "cov": 1, "cutoff": 0.01},
     "qc": {"maf_min": 0.01, "missing_max": 1.0, "genotype_missing": "reject"},
+    "pca": {"count": 0, "method": "exact", "grm_maf": 0.05, "threads": None, "memory_mb": None},
     "simulation": {"enabled": False, "seed": 20261105, "h2": 0.75, "nqtn": 10, "qtn_distribution": "normal",
                    "max_cells": 5000000},
     "report": {"alpha": 0.05, "multiple_testing": "bonferroni", "correction_scope": "per_trait", "plot_dpp": 50000,"plot_seed":20261105},
@@ -28,11 +29,11 @@ def catalogue():
         ("--out", "output.run_dir", "Output prefix owned by this run"),
         ("--hapmap/--vcf/--plink/--numeric/--binary", "input.format", "Import the selected genotype representation"),
         ("--uvcf/--zvcf", "input.format", "VCF text/gzip; normalized in C before import"),
-        ("--multi", "input.layout", "C merges complete binary chunks before one genome-wide GWAS"),
-        ("--gwas", "run/analyze command", "Actual BLINK_c computation"),
+        ("merge", "input.layout", "C merges complete binary chunks before one genome-wide GWAS"),
+        ("gwas", "run/analyze command", "Actual BLINK2 computation"),
         ("--glm", "engine.model", "BLINK or GLM; GLM exits after the initial covariate-adjusted scan"),
         ("--trait", "engine.trait / phenotype.traits", "1-based index; 0 all; named trait subsets map to native indices"),
-        ("--cycle_size", "engine.cycle_size", "Positive integer, initial SNPs per GWAS block. Default 2000. BLINK_c halves the effective block size and resumes at the current SNP on a cycle-buffer error."),
+        ("--cycle_size", "engine.cycle_size", "Positive integer, initial SNPs per GWAS block. Default 2000. BLINK2 halves the effective block size and resumes at the current SNP on a cycle-buffer error."),
         ("--max_loop", "engine.max_loop", "Positive integer; native default 10"),
         ("--bin_size", "engine.bin_size", "1..30 positive values, in megabases; native default 1e-6 (1 bp); active core uses first bin map"),
         ("--bin_selection", "engine.bin_selection", "null omits flag, preserving native initial cap 1e9; when set, 1..100 positive integers, only first value sets cap; no grid search"),
@@ -40,13 +41,16 @@ def catalogue():
         ("--cov", "engine.cov / covariates", "1 covariates each BLINK iteration (default), 2 initial scan only; intercept is automatic"),
         ("--cutoff", "engine.cutoff", "Internal iterative candidate cutoff; distinct from report.alpha"),
         ("--keep", "samples.keep", "Select samples by ID and retain matching metadata"),
-        ("--compress/--recode", "convert command", "Convert genotype formats while preserving metadata and hard calls"),
+        ("import/export", "convert command", "Convert genotype formats while preserving metadata and hard calls"),
         ("--noimp", "convert / qc.genotype_missing", "Conversion preserves missingness; GWAS rejects remaining missing calls; optional explicit C mode imputation"),
+        ("--pca", "pca.count / pca.method", "Append genotype PCs to covariates. Count 0 (default) disables PCA. Choose exact or approx."),
+        ("--grm-maf", "pca.grm_maf", "PCA-only frequency filter, default 0.05"),
+        ("--threads/--memory", "pca.threads / pca.memory_mb", "QC worker and workspace limits for the PCA stage"),
+        ("qc", "qc command", "Standalone missingness, frequency, HWE, LD, PCA and filtering. See references/blink2/QC.md."),
     ]
-    disabled = [("--pca", "Compile-time disabled in this build; supply precomputed PCs as covariates"),
-                ("--parallel", "Recognized but main resets it to zero"),
-                ("--host/--device", "Only consumed in disabled GPU branches; no working GPU path"),
-                ("--phe/--impute", "Not parsed by this source; use phenotype.path and explicit missing policy")]
+    disabled = [("--parallel", "GWAS is serial. Import and QC have separate worker pools."),
+                ("--host/--device", "GPU execution unavailable"),
+                ("--phe/--impute", "Use phenotype.path and explicit missing policy")]
     return {"schema_version": "1", "effective": [{"flag": a, "config": b, "behavior": c} for a,b,c in active],
             "unavailable": [{"flag": a, "reason": b} for a,b in disabled],
             "limits": {"bin_size":30,"bin_selection":100,"prior":100}}
@@ -103,6 +107,16 @@ def load_config(path):
     if engine["model"] not in ("BLINK","GLM") or engine["cov"] not in (1,2):
         raise ValueError("engine.model must be BLINK/GLM; engine.cov must be 1/2")
     for key in ("cycle_size","max_loop"):integer(engine[key],"engine."+key)
+    if engine["model"]=="GLM" and engine["prior"]:
+        raise ValueError("engine.prior requires the iterative BLINK model")
+    pca=config["pca"]
+    integer(pca["count"],"pca.count",0)
+    if pca["method"] not in ("exact","approx"):
+        raise ValueError("pca.method must be exact or approx")
+    probability(pca["grm_maf"],"pca.grm_maf",0.01,0.5)
+    for key in ("threads","memory_mb"):
+        if pca[key] is not None:
+            integer(pca[key],"pca."+key)
     integer(engine["trait"],"engine.trait",0)
     for key, limit in (("bin_size",30),("bin_selection",100),("prior",100)):
         value=engine[key]
@@ -145,12 +159,14 @@ def engine_argv(engine_path, prefix, output, parameters, trait, marker_ids):
             value=marker_ids.index(value)+1
         if value<1 or value>len(marker_ids):raise ValueError("Prior index outside post-QC marker range")
         prior.append(value)
-    args=[str(engine_path),"--file",str(prefix),"--out",str(output),"--binary","--gwas","--trait",str(trait),
-          "--cycle_size",str(parameters["cycle_size"]),"--max_loop",str(parameters["max_loop"]),"--cov",str(parameters["cov"]),
+    args=[str(engine_path),"gwas","--file",str(prefix),"--out",str(output),"--binary","--trait",str(trait),
+          "--cycle_size",str(parameters["cycle_size"])]
+    if parameters["model"]=="GLM":
+        return args + ["--glm"]
+    args += ["--max_loop",str(parameters["max_loop"]),"--cov",str(parameters["cov"]),
           "--cutoff",str(parameters["cutoff"])]
     for key in ("bin_size","bin_selection"):
         if parameters[key] is None:continue
         args += ["--"+key,str(len(parameters[key]))]+list(map(str,parameters[key]))
     if prior:args += ["--prior",str(len(prior))]+list(map(str,prior))
-    if parameters["model"]=="GLM":args.append("--glm")
     return args

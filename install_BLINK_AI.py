@@ -31,7 +31,7 @@ def read_payload():
             raise ValueError("Package integrity check failed for " + str(relative))
         payload[relative.as_posix()] = data
     manifest = json.loads(payload["bin/manifest.json"])
-    executables = {entry["path"] for group in ("engines", "conversion_tools") for entry in manifest[group]}
+    executables = {entry["path"] for entry in manifest["engines"]}
     return payload, executables
 
 

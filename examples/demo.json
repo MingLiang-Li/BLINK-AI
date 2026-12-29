@@ -1,0 +1,19 @@
+{
+  "input": {
+    "layout": "multi",
+    "format": "vcf_gz",
+    "path": "../DEMO_DATA/vcf_split_iid"
+  },
+  "phenotype": {
+    "path": "../DEMO_DATA/phenotypes.txt",
+    "traits": ["Faridpur_Aberdeen_phe"]
+  },
+  "covariates": {
+    "path": "../DEMO_DATA/covariates.cov",
+    "columns": ["PC1", "PC2", "PC3", "PC4"]
+  },
+  "engine": {"model": "BLINK"},
+  "qc": {"maf_min": 0.01, "genotype_missing": "reject"},
+  "runtime": {"project_root": ".."},
+  "output": {"run_dir": "../runs/demo"}
+}
